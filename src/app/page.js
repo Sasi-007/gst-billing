@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from 'react'
 import { supabase } from '@/lib/supabase'
 import { fmt } from '@/lib/gst'
 import { monthStartStr, todayStr } from '@/lib/finance'
+import { fetchAllRows } from '@/lib/supabaseBatch'
 import { readPageCache, writePageCache } from '@/lib/pageCache'
 import { clearPageVisits, getFrequentPages } from '@/lib/pageVisits'
 import LoadingPlaceholder from '@/components/LoadingPlaceholder'
@@ -13,20 +14,24 @@ import { useShop } from '@/context/ShopContext'
 
 async function fetchDashboardDirect(shopId, today, monthStart) {
   const [
-    todayBillsRes,
-    monthBillsRes,
+    todayBills,
+    monthBills,
     stockRes,
     recentBillsRes,
     creditAccountsRes,
-    creditEntriesRes,
+    creditEntries,
   ] = await Promise.all([
-    supabase.from('bills').select('total').eq('shop_id', shopId).gte('date', today).eq('bill_type', 'invoice'),
-    supabase.from('bills').select('total').eq('shop_id', shopId).gte('date', monthStart).eq('bill_type', 'invoice'),
+    fetchAllRows(() => supabase.from('bills').select('total').eq('shop_id', shopId).gte('date', today).eq('bill_type', 'invoice').order('id')),
+    fetchAllRows(() => supabase.from('bills').select('total').eq('shop_id', shopId).gte('date', monthStart).eq('bill_type', 'invoice').order('id')),
     supabase.from('products').select('id,name,stock_qty,min_stock,selling_price').eq('shop_id', shopId).eq('is_active', true).lte('stock_qty', 5).order('stock_qty').limit(10),
     supabase.from('bills').select('id,bill_no,date,customer_name,total,payment_status,payment_mode').eq('shop_id', shopId).eq('bill_type', 'invoice').order('created_at', { ascending: false }).limit(8),
     supabase.from('credit_accounts').select('id,relation_type,opening_balance').eq('shop_id', shopId),
-    supabase.from('credit_entries').select('account_id,amount,direction').eq('shop_id', shopId),
+    fetchAllRows(() => supabase.from('credit_entries').select('account_id,amount,direction').eq('shop_id', shopId).order('id')),
   ])
+
+  const todayBillsRes = { data: todayBills }
+  const monthBillsRes = { data: monthBills }
+  const creditEntriesRes = { data: creditEntries }
 
   const todaySales = (todayBillsRes.data || []).reduce((s, b) => s + (b.total || 0), 0)
   const monthSales = (monthBillsRes.data || []).reduce((s, b) => s + (b.total || 0), 0)

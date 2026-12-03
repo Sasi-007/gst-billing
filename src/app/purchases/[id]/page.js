@@ -14,11 +14,16 @@ import {
   syncProductPricingFromLatestPurchases,
 } from '@/lib/productStock'
 import { removePurchaseCreditEntry } from '@/lib/purchaseCredit'
+import { planSalesRemovalForPurchases, describeSalesRemovalPlan, applySalesRemovalPlan } from '@/lib/purchaseSalesCascade'
+import { isItcBlocked, setPurchaseItcBlocked } from '@/lib/itcStatus'
+import { useConfirm } from '@/context/ConfirmDialogContext'
 
 export default function PurchaseDetailsPage() {
   const { id } = useParams()
   const router = useRouter()
   const { shop } = useShop()
+  const { confirm } = useConfirm()
+  const [itcBusy, setItcBusy] = useState(false)
   const [loading, setLoading] = useState(true)
   const [bill, setBill] = useState(null)
   const [items, setItems] = useState([])
@@ -70,19 +75,31 @@ export default function PurchaseDetailsPage() {
   }, [id, shop?.id])
 
   async function handleDelete() {
-    if (!window.confirm(`Delete purchase ${bill.bill_no}? This cannot be undone.`)) return
     setDeleting(true)
     const purchaseQtyMap = buildQuantityMap(items)
 
     try {
+      const plan = await planSalesRemovalForPurchases(shop.id, [bill.id])
+      const impact = describeSalesRemovalPlan(plan)
+      const ok = await confirm({
+        title: `Delete purchase ${bill.bill_no}?`,
+        message: 'The bill and its items are removed, and the stock added by this purchase is taken back out automatically.',
+        details: (impact ? `${impact}\n\n` : 'No sales are linked to this purchase stock.\n\n') + 'This cannot be undone.',
+        confirmLabel: 'Delete purchase',
+      })
+      if (!ok) {
+        setDeleting(false)
+        return
+      }
+
       const { error: delErr } = await supabase
         .from('purchase_bills')
         .delete()
         .eq('id', bill.id)
         .eq('shop_id', shop.id)
       if (delErr) throw delErr
+      await applySalesRemovalPlan(shop.id, plan)
       await removePurchaseCreditEntry(shop.id, bill.id)
-      await syncProductPricingFromLatestPurchases(shop.id, Object.keys(purchaseQtyMap))
       await syncProductPricingFromLatestPurchases(shop.id, Object.keys(purchaseQtyMap))
       invalidatePurchaseImpactCache(shop.id)
       router.replace('/purchases')
@@ -90,6 +107,30 @@ export default function PurchaseDetailsPage() {
       setError(err.message || 'Failed to delete purchase')
     } finally {
       setDeleting(false)
+    }
+  }
+
+  async function handleToggleItc() {
+    const blocked = !isItcBlocked(bill)
+    const ok = await confirm({
+      title: blocked ? 'Mark supplier ITC as not filed?' : 'Mark supplier ITC as filed?',
+      message: blocked
+        ? `The supplier has not filed GST for ${bill.bill_no}, so its input GST of ${fmt(bill.gst_amount)} is excluded from ITC and Net GST Payable.`
+        : `Input GST of ${fmt(bill.gst_amount)} from ${bill.bill_no} will be claimed as ITC again.`,
+      details: 'Stock, sales and invoices are not changed. You can switch this back at any time.',
+      detailsTone: 'ok',
+      tone: 'warning',
+      confirmLabel: blocked ? 'Mark not filed' : 'Mark filed',
+    })
+    if (!ok) return
+    setItcBusy(true)
+    try {
+      const notes = await setPurchaseItcBlocked(shop.id, bill, blocked)
+      setBill((prev) => ({ ...prev, notes }))
+    } catch (err) {
+      setError(err.message || 'Failed to update ITC status')
+    } finally {
+      setItcBusy(false)
     }
   }
 
@@ -140,6 +181,14 @@ export default function PurchaseDetailsPage() {
             </div>
             <div className="text-sm text-gray-600 mt-1">
               Supplier: {bill.suppliers?.name || '—'}
+            </div>
+            <div className="mt-1.5 flex items-center gap-2">
+              <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${isItcBlocked(bill) ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'}`}>
+                {isItcBlocked(bill) ? 'ITC not filed by supplier' : 'ITC claimed'}
+              </span>
+              <button onClick={handleToggleItc} disabled={itcBusy} className="text-xs text-blue-600 hover:underline disabled:opacity-50">
+                {isItcBlocked(bill) ? 'Mark as filed' : 'Mark as not filed'}
+              </button>
             </div>
           </div>
           <div className="text-right">

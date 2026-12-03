@@ -22,6 +22,9 @@ import {
   updatePendingAction,
 } from '@/lib/offlineBilling'
 import { syncPurchaseCreditEntry } from '@/lib/purchaseCredit'
+import { planSalesRemovalForPurchases, describeSalesRemovalPlan, applySalesRemovalPlan } from '@/lib/purchaseSalesCascade'
+import { isItcBlocked, stripItcTag, withItcTag } from '@/lib/itcStatus'
+import { useConfirm } from '@/context/ConfirmDialogContext'
 
 function isOnline() {
   return typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -147,6 +150,8 @@ export default function NewPurchasePage() {
   const [paidAmt,    setPaidAmt]   = useState('')
   const [paidAmtTouched, setPaidAmtTouched] = useState(false)
   const [notes,      setNotes]     = useState('')
+  const [itcBlocked, setItcBlocked] = useState(false)
+  const { confirm } = useConfirm()
   const [isInterstate, setIsInterstate] = useState(false)
   const [roundOff,   setRoundOff]  = useState('')
   const [suppliers,  setSuppliers] = useState([])
@@ -215,7 +220,8 @@ export default function NewPurchasePage() {
       setPayMode(b.payment_mode ? b.payment_mode.charAt(0).toUpperCase() + b.payment_mode.slice(1) : 'Credit')
       setPaidAmt(String(b.paid_amount ?? ''))
       setPaidAmtTouched(true)
-      setNotes(b.notes || '')
+      setNotes(stripItcTag(b.notes))
+      setItcBlocked(isItcBlocked(b))
       setIsInterstate(!!b.is_interstate)
       setRoundOff(b.round_off_amount ? String(b.round_off_amount) : '')
 
@@ -666,7 +672,7 @@ export default function NewPurchasePage() {
           paid_amount: paid,
           payment_mode: payMode.toLowerCase(),
           payment_status: paid >= grandTotal ? 'paid' : paid > 0 ? 'partial' : 'unpaid',
-          notes: notes || null,
+          notes: withItcTag(notes, itcBlocked),
         }
         await enqueuePendingAction(shop.id, {
           type: 'purchase-bill',
@@ -727,6 +733,7 @@ export default function NewPurchasePage() {
       if (!no) throw new Error('Purchase number could not be generated')
       setBillNo(no)
       let oldImpactMap = {}
+      let salesPlan = null
       const previousMrpStamps = new Map()
       if (editPurchaseId) {
         const { data: oldItems, error: oldItemsErr } = await supabase
@@ -739,6 +746,28 @@ export default function NewPurchasePage() {
         for (const row of oldItems || []) {
           if (row.product_id && !previousMrpStamps.has(row.product_id)) {
             previousMrpStamps.set(row.product_id, { mrp: Number(row.mrp || 0), created_at: row.created_at })
+          }
+        }
+        const nextQtyMap = buildQuantityMap(filledItems)
+        const reductions = Object.entries(oldImpactMap)
+          .map(([productId, oldQty]) => ({
+            purchaseBillId: editPurchaseId,
+            productId,
+            qty: Number(oldQty || 0) - Number(nextQtyMap[productId] || 0),
+          }))
+          .filter((r) => r.qty > 0.0005)
+        if (reductions.length) {
+          salesPlan = await planSalesRemovalForPurchases(shop.id, [], reductions)
+          const impact = describeSalesRemovalPlan(salesPlan)
+          if (impact) {
+            const ok = await confirm({
+              title: `Save changes to ${no}?`,
+              message: 'Quantities were reduced, so some stock that was already sold no longer exists in this purchase.',
+              details: `${impact}\n\nThis cannot be undone.`,
+              confirmLabel: 'Save and update sales',
+              tone: 'warning',
+            })
+            if (!ok) { setSaving(false); return }
           }
         }
       }
@@ -758,7 +787,7 @@ export default function NewPurchasePage() {
         paid_amount: paid,
         payment_mode: payMode.toLowerCase(),
         payment_status: paid >= grandTotal ? 'paid' : paid > 0 ? 'partial' : 'unpaid',
-        notes: notes || null,
+        notes: withItcTag(notes, itcBlocked),
       }
       const selectedSupplier = suppliers.find((supplier) => supplier.id === validSuppId) || null
 
@@ -824,6 +853,8 @@ export default function NewPurchasePage() {
         })
       )
       if (itemErr) throw itemErr
+
+      if (salesPlan?.bills?.length) await applySalesRemovalPlan(shop.id, salesPlan)
 
       await syncProductPricingFromLatestPurchases(shop.id, [...productIds])
       invalidatePurchaseImpactCache(shop.id)
@@ -1159,6 +1190,10 @@ export default function NewPurchasePage() {
             <textarea value={notes} onChange={e => setNotes(e.target.value)}
               placeholder="Notes" rows={2}
               className="w-full border rounded px-2 py-1 text-sm resize-none" />
+            <label className="flex items-center gap-2 text-xs text-gray-700">
+              <input type="checkbox" checked={itcBlocked} onChange={e => setItcBlocked(e.target.checked)} />
+              Supplier has not filed GST — exclude this purchase from ITC
+            </label>
             <div className="flex flex-wrap gap-3 items-end">
               <div>
                 <div className="text-xs text-gray-500 mb-0.5">Payment Mode</div>

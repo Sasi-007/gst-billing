@@ -14,6 +14,7 @@
 import { supabase } from './supabase'
 import { fetchAllRows, fetchAllRowsByIds } from './supabaseBatch'
 import { buildGstRegisters, formatReportDate, num, round2 } from './gstRegisters'
+import { stripItcTag } from './itcStatus'
 import { fetchPriceHistoryForPeriod, sourceLabel } from './priceHistory'
 
 export const MONTH_NAMES = [
@@ -499,7 +500,7 @@ function buildPurchaseSummaryRows(purchaseBills) {
     Due: dueAmount(bill),
     'Payment Mode': bill.payment_mode || '',
     'Payment Status': bill.payment_status || '',
-    Notes: bill.notes || '',
+    Notes: stripItcTag(bill.notes),
   }))
 }
 

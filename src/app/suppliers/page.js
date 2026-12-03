@@ -8,7 +8,7 @@ import { monthStartStr, todayStr } from '../../lib/finance'
 import { useShop } from '../../context/ShopContext'
 import { useConfirm } from '../../context/ConfirmDialogContext'
 import { clearPageCacheByPrefix, readPageCache, writePageCache } from '../../lib/pageCache'
-import { fetchAllRowsByIds } from '../../lib/supabaseBatch'
+import { fetchAllRows, fetchAllRowsByIds } from '../../lib/supabaseBatch'
 import LoadingPlaceholder from '../../components/LoadingPlaceholder'
 import { usePageLoadingState } from '../../context/PageLoadingContext'
 import { useDebouncedValue } from '../../lib/useDebouncedValue'
@@ -57,17 +57,18 @@ export default function SuppliersPage() {
     if (statusFilter === 'active') q = q.eq('is_active', true)
     else if (statusFilter === 'inactive') q = q.eq('is_active', false)
     if (debouncedSearch) q = q.ilike('name', `%${debouncedSearch}%`)
-    const [{ data }, statsRes] = await Promise.all([
+    const [{ data }, statsRows] = await Promise.all([
       q,
-      supabase
+      fetchAllRows(() => supabase
         .from('purchase_bills')
         .select('supplier_id,total,paid_amount,date')
         .eq('shop_id', shop.id)
         .gte('date', dateFrom)
-        .lte('date', dateTo),
+        .lte('date', dateTo)
+        .order('id')).catch(() => []),
     ])
     const nextSuppliers = data || []
-    const nextStats = statsRes.data || []
+    const nextStats = statsRows
     setSuppliers(nextSuppliers)
     setBillStats(nextStats)
     writePageCache(cacheKey, { suppliers: nextSuppliers, billStats: nextStats })

@@ -11,6 +11,8 @@ export function num(value) {
   return Number(value) || 0
 }
 
+import { isItcBlocked } from './itcStatus'
+
 export function round2(value) {
   return Math.round((num(value) + Number.EPSILON) * 100) / 100
 }
@@ -94,7 +96,11 @@ export function buildGstRegisters({
     hsnMap[key].total += num(item.total)
   })
 
-  purchaseItems.forEach((item) => {
+  // Purchases whose supplier has not filed give no input credit.
+  const itcBlockedIds = new Set(purchaseBills.filter(isItcBlocked).map((bill) => bill.id))
+  const itcItems = purchaseItems.filter((item) => !itcBlockedIds.has(item.purchase_bill_id))
+
+  itcItems.forEach((item) => {
     const rate = String(item.gst_rate || 0)
     if (!taxMap[rate]) taxMap[rate] = { rate, outwardTaxable: 0, outwardGst: 0, inwardTaxable: 0, inwardGst: 0 }
     taxMap[rate].inwardTaxable += taxableValue(item)
@@ -109,7 +115,7 @@ export function buildGstRegisters({
   const totalSales = salesBills.reduce((sum, bill) => sum + num(bill.total), 0)
   const totalPurchases = purchaseBills.reduce((sum, bill) => sum + num(bill.total), 0)
   const outputGst = salesItems.reduce((sum, item) => sum + num(item.gst_amount), 0)
-  const inputGst = purchaseItems.reduce((sum, item) => sum + num(item.gst_amount), 0)
+  const inputGst = itcItems.reduce((sum, item) => sum + num(item.gst_amount), 0)
 
   const b2bSalesBills = salesBills.filter((bill) => !!String(bill.customer_gstin || '').trim())
   const b2cSalesBills = salesBills.filter((bill) => !String(bill.customer_gstin || '').trim())
@@ -143,7 +149,7 @@ export function buildGstRegisters({
         'GST Rate': '',
         'Taxable Value': round2(num(bill.subtotal)),
         CGST: round2(num(bill.cgst_amount) || (num(bill.igst_amount) ? 0 : num(bill.gst_amount) / 2)),
-        SGST: round2(num(bill.sgst_amount) || (num(bill.igst_amount) ? 0 : num(bill.gst_amount) / 2)),
+        SGST: num(bill.sgst_amount) ? round2(num(bill.sgst_amount)) : (num(bill.igst_amount) ? 0 : round2(num(bill.gst_amount)) - round2(num(bill.gst_amount) / 2)),
         IGST: round2(num(bill.igst_amount)),
         'Total GST': round2(num(bill.gst_amount)),
         ...tail,
@@ -154,8 +160,8 @@ export function buildGstRegisters({
       ...base,
       'GST Rate': `${slab.rate}%`,
       'Taxable Value': round2(slab.taxable),
-      CGST: round2(slab.cgst),
-      SGST: round2(slab.sgst),
+      CGST: round2(round2(slab.gst - slab.igst) / 2),
+      SGST: round2(slab.gst - slab.igst) - round2(round2(slab.gst - slab.igst) / 2),
       IGST: round2(slab.igst),
       'Total GST': round2(slab.gst),
       ...tail,
@@ -186,7 +192,7 @@ export function buildGstRegisters({
     }
     const taxRow = (gst) => ({
       CGST: interstate ? 0 : round2(gst / 2),
-      SGST: interstate ? 0 : round2(gst / 2),
+      SGST: interstate ? 0 : round2(gst) - round2(gst / 2),
       IGST: interstate ? round2(gst) : 0,
       'Input GST': round2(gst),
     })
@@ -224,7 +230,7 @@ export function buildGstRegisters({
       'GST Rate': `${item.gst_rate || 0}%`,
       'Taxable Value': taxableValue(item),
       CGST: round2(num(item.gst_amount) / 2),
-      SGST: round2(num(item.gst_amount) / 2),
+      SGST: round2(num(item.gst_amount)) - round2(num(item.gst_amount) / 2),
       IGST: 0,
       'Total GST': round2(num(item.gst_amount)),
       'Line Total': round2(num(item.total)),
@@ -237,8 +243,6 @@ export function buildGstRegisters({
     const rate = String(item.gst_rate || 0)
     if (!b2cSummaryMap[rate]) b2cSummaryMap[rate] = { rate, taxable: 0, cgst: 0, sgst: 0, igst: 0, gst: 0, total: 0 }
     b2cSummaryMap[rate].taxable += taxableValue(item)
-    b2cSummaryMap[rate].cgst += round2(num(item.gst_amount) / 2)
-    b2cSummaryMap[rate].sgst += round2(num(item.gst_amount) / 2)
     b2cSummaryMap[rate].gst += num(item.gst_amount)
     b2cSummaryMap[rate].total += num(item.total)
   })
@@ -248,8 +252,8 @@ export function buildGstRegisters({
     .map((row) => ({
       'GST Rate': `${row.rate}%`,
       'Taxable Value': round2(row.taxable),
-      CGST: round2(row.cgst),
-      SGST: round2(row.sgst),
+      CGST: round2(round2(row.gst) / 2),
+      SGST: round2(row.gst) - round2(round2(row.gst) / 2),
       IGST: round2(row.igst),
       'Total GST': round2(row.gst),
       'Sales Value': round2(row.total),
@@ -280,7 +284,7 @@ export function buildGstRegisters({
     'GST Rate': `${row.rate}%`,
     'Outward Taxable': round2(row.outwardTaxable),
     'Outward CGST': round2(row.outwardGst / 2),
-    'Outward SGST': round2(row.outwardGst / 2),
+    'Outward SGST': round2(round2(row.outwardGst) - round2(row.outwardGst / 2)),
     'Outward GST': round2(row.outwardGst),
     'Inward Taxable': round2(row.inwardTaxable),
     'Input GST': round2(row.inwardGst),

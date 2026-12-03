@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { supabase } from '@/lib/supabase'
+import { fetchAllRowsByIds } from '@/lib/supabaseBatch'
 import { ensureCustomerRecord, isMissingCustomerSchemaError, isUuidLike, normalizeCustomerPhone } from '@/lib/customers'
 import { fmt } from '@/lib/gst'
 import { calculateCreditBalance, formatSettlementLabel, groupCreditEntriesByAccount, normalizeSettlementDay, WEEKDAY_OPTIONS } from '@/lib/credits'
@@ -120,14 +121,17 @@ async function applyBorrowerCollectionToInvoices(shopId, accountId, amount) {
     .filter(Boolean))]
   if (!billIds.length) return
 
-  const { data: billRows, error: billErr } = await supabase
-    .from('bills')
-    .select('id,date,created_at,total,paid_amount,payment_status')
-    .eq('shop_id', shopId)
-    .in('id', billIds)
-  if (billErr) throw billErr
+  const billRows = await fetchAllRowsByIds(
+    () => supabase
+      .from('bills')
+      .select('id,date,created_at,total,paid_amount,payment_status')
+      .eq('shop_id', shopId)
+      .order('id'),
+    'id',
+    billIds
+  )
 
-  const openBills = (billRows || [])
+  const openBills = billRows
     .filter((bill) => Number(bill.total || 0) - Number(bill.paid_amount || 0) > 0)
     .sort((left, right) => {
       const leftTime = new Date(left.date ? `${left.date}T00:00:00` : left.created_at || 0).getTime()

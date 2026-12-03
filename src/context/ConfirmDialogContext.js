@@ -105,13 +105,17 @@ function Dialog({ request, onResolve }) {
 
           {details && (
             <div
-              className={`mt-2 whitespace-pre-line rounded-lg px-3 py-2 text-xs ${
+              className={`mt-2 whitespace-pre-line break-words rounded-lg px-3 py-2 text-xs leading-relaxed ${
                 detailsTone === 'ok'
                   ? 'bg-emerald-50 text-emerald-900'
                   : 'bg-amber-50 text-amber-900'
               }`}
             >
-              {details}
+              {String(details).split('\n').map((line, index) => (
+                line.trim()
+                  ? <div key={index} className={line.trim().startsWith('•') ? 'mt-1 pl-3 -indent-3' : 'mt-1 first:mt-0'}>{line}</div>
+                  : <div key={index} className="h-1.5" />
+              ))}
             </div>
           )}
 

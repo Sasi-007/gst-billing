@@ -19,6 +19,7 @@ import {
 import { readPageCache, writePageCache } from '@/lib/pageCache'
 import { useDebouncedValue } from '@/lib/useDebouncedValue'
 import { supabase } from '@/lib/supabase'
+import { fetchAllRowsByIds } from '@/lib/supabaseBatch'
 
 const EMPTY_FORM = { name: '', phone: '', gstin: '', address: '' }
 
@@ -53,18 +54,23 @@ async function getBorrowerAccountBalances(shopId, accountIds) {
   const uniqueAccountIds = [...new Set((accountIds || []).filter(Boolean))]
   if (!shopId || uniqueAccountIds.length === 0) return new Map()
 
-  const [{ data: accounts, error: accountsError }, { data: entries, error: entriesError }] = await Promise.all([
+  const [{ data: accounts, error: accountsError }, entriesResult] = await Promise.all([
     supabase
       .from('credit_accounts')
       .select('id,opening_balance')
       .eq('shop_id', shopId)
       .in('id', uniqueAccountIds),
-    supabase
-      .from('credit_entries')
-      .select('account_id,amount,direction')
-      .eq('shop_id', shopId)
-      .in('account_id', uniqueAccountIds),
+    fetchAllRowsByIds(
+      () => supabase
+        .from('credit_entries')
+        .select('id,account_id,amount,direction')
+        .eq('shop_id', shopId)
+        .order('id'),
+      'account_id',
+      uniqueAccountIds
+    ).then((data) => ({ data, error: null }), (error) => ({ data: null, error })),
   ])
+  const { data: entries, error: entriesError } = entriesResult
 
   if (accountsError) throw accountsError
   if (entriesError) throw entriesError

@@ -9,11 +9,13 @@ import LoadingPlaceholder from '@/components/LoadingPlaceholder'
 import PurchaseImportPanel from '@/components/PurchaseImportPanel'
 import { useShop } from '@/context/ShopContext'
 import { useConfirm } from '@/context/ConfirmDialogContext'
+import { stripItcTag } from '@/lib/itcStatus'
 import { usePageLoadingState } from '@/context/PageLoadingContext'
 import { useDebouncedValue } from '@/lib/useDebouncedValue'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { syncPurchaseCreditEntry, removePurchaseCreditEntry } from '@/lib/purchaseCredit'
+import { planSalesRemovalForPurchases, describeSalesRemovalPlan, applySalesRemovalPlan } from '@/lib/purchaseSalesCascade'
 import {
   buildQuantityMap,
   invalidatePurchaseImpactCache,
@@ -310,7 +312,7 @@ export default function PurchasesPage() {
       Due: getDueAmount(bill),
       'Payment Mode': bill.payment_mode || '',
       Status: bill.payment_status || '',
-      Notes: bill.notes || '',
+      Notes: stripItcTag(bill.notes),
     }))
     downloadCsv(`purchases-${dateFrom}-to-${dateTo}.csv`, Object.keys(rows[0] || {
       'Bill No': '', Date: '', Supplier: '', 'Supplier Phone': '', 'Supplier GSTIN': '', 'Supplier Invoice No': '', Subtotal: '', GST: '', Total: '', Paid: '', Due: '', 'Payment Mode': '', Status: '', Notes: '',
@@ -495,16 +497,18 @@ export default function PurchasesPage() {
 
   async function handleDeleteBill(bill) {
     if (!shop?.id || !bill?.id) return
-    const ok = await confirm({
-      title: `Delete purchase ${bill.bill_no}?`,
-      message: 'The bill and its items are removed, and the stock added by this purchase is taken back out automatically.',
-      details: 'Sales bills are not affected. This cannot be undone.',
-      confirmLabel: 'Delete purchase',
-    })
-    if (!ok) return
-
     setDeletingBillId(bill.id)
     try {
+      const plan = await planSalesRemovalForPurchases(shop.id, [bill.id])
+      const impact = describeSalesRemovalPlan(plan)
+      const ok = await confirm({
+        title: `Delete purchase ${bill.bill_no}?`,
+        message: 'The bill and its items are removed, and the stock added by this purchase is taken back out automatically.',
+        details: (impact ? `${impact}\n\n` : 'No sales are linked to this purchase stock.\n\n') + 'This cannot be undone.',
+        confirmLabel: 'Delete purchase',
+      })
+      if (!ok) return
+
       const { data: lineItems, error: itemsErr } = await supabase
         .from('purchase_bill_items')
         .select('product_id,quantity')
@@ -518,6 +522,7 @@ export default function PurchasesPage() {
         .eq('id', bill.id)
         .eq('shop_id', shop.id)
       if (delErr) throw delErr
+      await applySalesRemovalPlan(shop.id, plan)
 
       const purchaseQtyMap = buildQuantityMap(lineItems)
       await removePurchaseCreditEntry(shop.id, bill.id)
@@ -545,9 +550,7 @@ export default function PurchasesPage() {
 
     setBulkDeleting(true)
     try {
-      // Fetch line items for the selected purchases so we know exactly how much
-      // stock will be reversed (and can warn if a product would go negative,
-      // i.e. some of that purchased stock has already been sold/used elsewhere).
+      // Fetch line items for the selected purchases to know which products are affected.
       const { data: lineItems, error: itemsErr } = await supabase
         .from('purchase_bill_items')
         .select('product_id,quantity,product_name')
@@ -557,51 +560,15 @@ export default function PurchasesPage() {
 
       const purchaseQtyMap = buildQuantityMap(lineItems)
       const productIds = Object.keys(purchaseQtyMap)
-      const nameByProductId = new Map((lineItems || []).map((row) => [row.product_id, row.product_name]))
 
-      let stockRows = []
-      if (productIds.length) {
-        const { data, error: stockErr } = await supabase
-          .from('products')
-          .select('id,name,stock_qty')
-          .eq('shop_id', shop.id)
-          .in('id', productIds)
-        if (stockErr) throw stockErr
-        stockRows = data || []
-      }
-      const stockByProductId = new Map(stockRows.map((row) => [row.id, row]))
-
-      const negativeStockWarnings = productIds
-        .map((productId) => {
-          const removeQty = purchaseQtyMap[productId]
-          const product = stockByProductId.get(productId)
-          const currentStock = Number(product?.stock_qty || 0)
-          const resultingStock = currentStock - removeQty
-          return resultingStock < 0
-            ? {
-                name: product?.name || nameByProductId.get(productId) || 'Unknown product',
-                currentStock,
-                removeQty,
-                resultingStock,
-              }
-            : null
-        })
-        .filter(Boolean)
+      const plan = await planSalesRemovalForPurchases(shop.id, selectedBillIds)
+      const impact = describeSalesRemovalPlan(plan)
 
       const billList = selectedBills.map((bill) => bill.bill_no).join(', ')
       let message = `${billList}\n`
-      message += 'Sales bills are not affected — those records stay untouched.\n'
       message += 'Stock for the products on these purchases is reduced by the quantities purchased.'
 
-      let details = 'This cannot be undone.'
-      if (negativeStockWarnings.length) {
-        details = 'Some of this stock appears to have already been sold or used elsewhere. '
-          + 'Deleting pushes these products below zero stock:\n'
-          + negativeStockWarnings
-            .map((w) => `• ${w.name}: current ${w.currentStock} − ${w.removeQty} = ${w.resultingStock}`)
-            .join('\n')
-          + '\nYou may want to adjust stock manually afterwards.'
-      }
+      const details = (impact ? `${impact}\n\n` : 'No sales are linked to this purchase stock.\n\n') + 'This cannot be undone.'
 
       const ok = await confirm({
         title: `Delete ${selectedBillIds.length} purchase${selectedBillIds.length > 1 ? 's' : ''}?`,
@@ -620,6 +587,7 @@ export default function PurchasesPage() {
         .eq('shop_id', shop.id)
         .in('id', selectedBillIds)
       if (delErr) throw delErr
+      await applySalesRemovalPlan(shop.id, plan)
 
       const creditErrors = []
       for (const billId of selectedBillIds) {

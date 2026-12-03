@@ -5,6 +5,7 @@ import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import { supabase } from '../../lib/supabase'
 import { fmt } from '../../lib/gst'
+import { isItcBlocked } from '../../lib/itcStatus'
 import { calculateCreditBalance, formatSettlementLabel, groupCreditEntriesByAccount } from '../../lib/credits'
 import { lastMonthEndStr, lastMonthStartStr, monthStartStr, todayStr } from '../../lib/finance'
 import {
@@ -159,8 +160,8 @@ function GSTSummary({ data }) {
             <tr key={rate} className="border-b hover:bg-gray-50">
               <td className="px-3 py-1.5 text-center font-medium">{rate}%</td>
               <td className="px-3 py-1.5 text-right">{fmt(d.outward_base)}</td>
-              <td className="px-3 py-1.5 text-right">{fmt(d.outward_gst/2)}</td>
-              <td className="px-3 py-1.5 text-right">{fmt(d.outward_gst/2)}</td>
+              <td className="px-3 py-1.5 text-right">{fmt(Math.ceil(Math.round(d.outward_gst*100)/2)/100)}</td>
+              <td className="px-3 py-1.5 text-right">{fmt(Math.floor(Math.round(d.outward_gst*100)/2)/100)}</td>
               <td className="px-3 py-1.5 text-right font-medium">{fmt(d.outward_gst)}</td>
               <td className="px-3 py-1.5 text-right text-blue-600">{fmt(d.inward_base)}</td>
               <td className="px-3 py-1.5 text-right text-blue-600">{fmt(d.inward_gst)}</td>
@@ -790,7 +791,7 @@ async function fetchItemsForBillIds(table, idColumn, billIds, columns) {
   const all = []
   for (let i = 0; i < billIds.length; i += batchSize) {
     const batch = billIds.slice(i, i + batchSize)
-    const rows = await fetchAllRows(() => supabase.from(table).select(columns).in(idColumn, batch))
+    const rows = await fetchAllRows(() => supabase.from(table).select(columns).in(idColumn, batch).order('id'))
     all.push(...rows)
   }
   return all
@@ -856,114 +857,99 @@ async function fetchStockValuation(shopId, asOnDate) {
   return valuation
 }
 
-async function fetchReportsDirect({ shopId, tab, dateFrom, dateTo }) {  if (tab === 'sales') {
-    const { data } = await supabase.from('bills').select('*').eq('shop_id', shopId).eq('bill_type', 'invoice').gte('date', dateFrom).lte('date', dateTo).order('date')
-    return data || []
+async function fetchReportsDirect({ shopId, tab, dateFrom, dateTo }) {
+  if (tab === 'sales') {
+    return fetchAllRows(() => supabase.from('bills').select('*').eq('shop_id', shopId).eq('bill_type', 'invoice').gte('date', dateFrom).lte('date', dateTo).order('date').order('id'))
   }
   if (tab === 'purchases') {
-    const { data } = await supabase.from('purchase_bills').select('*, suppliers(name)').eq('shop_id', shopId).gte('date', dateFrom).lte('date', dateTo).order('date')
-    return data || []
+    return fetchAllRows(() => supabase.from('purchase_bills').select('*, suppliers(name)').eq('shop_id', shopId).gte('date', dateFrom).lte('date', dateTo).order('date').order('id'))
   }
   if (tab === 'stockcheck') {
-    const [{ data: purchaseBills }, { data: salesBills }] = await Promise.all([
-      supabase.from('purchase_bills').select('id').eq('shop_id', shopId).gte('date', dateFrom).lte('date', dateTo),
-      supabase.from('bills').select('id,bill_type').eq('shop_id', shopId).gte('date', dateFrom).lte('date', dateTo),
+    const [purchaseBills, salesBills] = await Promise.all([
+      fetchAllRows(() => supabase.from('purchase_bills').select('id').eq('shop_id', shopId).gte('date', dateFrom).lte('date', dateTo).order('id')),
+      fetchAllRows(() => supabase.from('bills').select('id,bill_type').eq('shop_id', shopId).gte('date', dateFrom).lte('date', dateTo).order('id')),
     ])
-    const purchaseBillIds = (purchaseBills || []).map(b => b.id)
-    const invoiceBillIds = (salesBills || []).filter(b => b.bill_type === 'invoice').map(b => b.id)
-    const otherBillIds = (salesBills || []).filter(b => b.bill_type !== 'invoice').map(b => b.id)
+    const purchaseBillIds = purchaseBills.map(b => b.id)
+    const invoiceBillIds = salesBills.filter(b => b.bill_type === 'invoice').map(b => b.id)
+    const otherBillIds = salesBills.filter(b => b.bill_type !== 'invoice').map(b => b.id)
 
-    const [{ data: purchaseItems }, { data: invoiceItems }, { data: otherItems }] = await Promise.all([
-      purchaseBillIds.length ? supabase.from('purchase_bill_items').select('product_id,quantity').in('purchase_bill_id', purchaseBillIds) : Promise.resolve({ data: [] }),
-      invoiceBillIds.length ? supabase.from('bill_items').select('product_id,quantity').in('bill_id', invoiceBillIds) : Promise.resolve({ data: [] }),
-      otherBillIds.length ? supabase.from('bill_items').select('product_id,quantity').in('bill_id', otherBillIds) : Promise.resolve({ data: [] }),
+    const [purchaseItems, invoiceItems, otherItems] = await Promise.all([
+      fetchItemsForBillIds('purchase_bill_items', 'purchase_bill_id', purchaseBillIds, 'product_id,quantity'),
+      fetchItemsForBillIds('bill_items', 'bill_id', invoiceBillIds, 'product_id,quantity'),
+      fetchItemsForBillIds('bill_items', 'bill_id', otherBillIds, 'product_id,quantity'),
     ])
 
     const productIds = [...new Set([
-      ...(purchaseItems || []).map(i => i.product_id),
-      ...(invoiceItems || []).map(i => i.product_id),
-      ...(otherItems || []).map(i => i.product_id),
+      ...purchaseItems.map(i => i.product_id),
+      ...invoiceItems.map(i => i.product_id),
+      ...otherItems.map(i => i.product_id),
     ].filter(Boolean))]
 
-    const { data: products } = productIds.length
-      ? await supabase.from('products').select('id,name,hsn_code,gst_rate,unit,stock_qty,selling_price').eq('shop_id', shopId).in('id', productIds)
-      : { data: [] }
+    const products = productIds.length
+      ? await fetchItemsForBillIds('products', 'id', productIds, 'id,name,hsn_code,gst_rate,unit,stock_qty,selling_price')
+      : []
 
-    return {
-      purchaseItems: purchaseItems || [],
-      invoiceItems: invoiceItems || [],
-      otherItems: otherItems || [],
-      products: products || [],
-    }
+    return { purchaseItems, invoiceItems, otherItems, products }
   }
   if (tab === 'credits') {
-    const [{ data: accounts }, { data: entries }] = await Promise.all([
-      supabase.from('credit_accounts').select('*').eq('shop_id', shopId).order('party_name'),
-      supabase.from('credit_entries').select('id,account_id,amount,direction,entry_date').eq('shop_id', shopId),
+    const [accounts, allEntries] = await Promise.all([
+      fetchAllRows(() => supabase.from('credit_accounts').select('*').eq('shop_id', shopId).order('party_name').order('id')),
+      fetchAllRows(() => supabase.from('credit_entries').select('id,account_id,amount,direction,entry_date').eq('shop_id', shopId).order('id')),
     ])
-    const allEntries = entries || []
-    return { accounts: accounts || [], allEntries, periodEntries: allEntries.filter(e => e.entry_date >= dateFrom && e.entry_date <= dateTo) }
+    return { accounts, allEntries, periodEntries: allEntries.filter(e => e.entry_date >= dateFrom && e.entry_date <= dateTo) }
   }
   if (tab === 'gst') {
-    const [{ data: salesBills }, { data: purchaseBills }] = await Promise.all([
-      supabase.from('bills').select('id').eq('shop_id', shopId).eq('bill_type', 'invoice').gte('date', dateFrom).lte('date', dateTo),
-      supabase.from('purchase_bills').select('id').eq('shop_id', shopId).gte('date', dateFrom).lte('date', dateTo),
+    const [salesBills, purchaseBills] = await Promise.all([
+      fetchAllRows(() => supabase.from('bills').select('id').eq('shop_id', shopId).eq('bill_type', 'invoice').gte('date', dateFrom).lte('date', dateTo).order('id')),
+      fetchAllRows(() => supabase.from('purchase_bills').select('id,notes').eq('shop_id', shopId).gte('date', dateFrom).lte('date', dateTo).order('id')),
     ])
-    const salesBillIds = (salesBills || []).map(b => b.id)
-    const purchaseBillIds = (purchaseBills || []).map(b => b.id)
-    const [{ data: sales }, { data: purchases }] = await Promise.all([
-      salesBillIds.length ? supabase.from('bill_items').select('gst_rate,base_rate,quantity,gst_amount').in('bill_id', salesBillIds) : Promise.resolve({ data: [] }),
-      purchaseBillIds.length ? supabase.from('purchase_bill_items').select('gst_rate,base_rate,quantity,gst_amount').in('purchase_bill_id', purchaseBillIds) : Promise.resolve({ data: [] }),
+    const salesBillIds = salesBills.map(b => b.id)
+    const purchaseBillIds = purchaseBills.filter(b => !isItcBlocked(b)).map(b => b.id)
+    const [sales, purchases] = await Promise.all([
+      fetchItemsForBillIds('bill_items', 'bill_id', salesBillIds, 'gst_rate,base_rate,quantity,gst_amount'),
+      fetchItemsForBillIds('purchase_bill_items', 'purchase_bill_id', purchaseBillIds, 'gst_rate,base_rate,quantity,gst_amount'),
     ])
-    return { sales: sales || [], purchases: purchases || [] }
+    return { sales, purchases }
   }
   if (tab === 'auditor') {
-    const [{ data: salesBills }, { data: purchaseBills }, { data: expenses }, stockValuation] = await Promise.all([
-      supabase
+    const [salesBills, purchaseBills, expenses, stockValuation] = await Promise.all([
+      fetchAllRows(() => supabase
         .from('bills')
         .select('id,bill_no,date,customer_name,customer_gstin,subtotal,cgst_amount,sgst_amount,igst_amount,gst_amount,total,payment_status')
         .eq('shop_id', shopId)
         .eq('bill_type', 'invoice')
         .gte('date', dateFrom)
         .lte('date', dateTo)
-        .order('date'),
-      supabase
+        .order('date')
+        .order('id')),
+      fetchAllRows(() => supabase
         .from('purchase_bills')
-        .select('id,bill_no,supplier_invoice_no,date,subtotal,gst_amount,total,payment_status,is_interstate,suppliers(name,gstin)')
+        .select('id,bill_no,supplier_invoice_no,date,subtotal,gst_amount,total,payment_status,is_interstate,notes,suppliers(name,gstin)')
         .eq('shop_id', shopId)
         .gte('date', dateFrom)
         .lte('date', dateTo)
-        .order('date'),
-      supabase
+        .order('date')
+        .order('id')),
+      fetchAllRows(() => supabase
         .from('expenses')
         .select('expense_date,title,category,amount,payment_mode,notes')
         .eq('shop_id', shopId)
         .gte('expense_date', dateFrom)
         .lte('expense_date', dateTo)
-        .order('expense_date'),
+        .order('expense_date')
+        .order('id')),
       fetchStockValuation(shopId, dateTo),
     ])
-    const salesBillIds = (salesBills || []).map(b => b.id)
-    const purchaseBillIds = (purchaseBills || []).map(b => b.id)
-    const [{ data: salesItems }, { data: purchaseItems }] = await Promise.all([
-      salesBillIds.length
-        ? supabase.from('bill_items').select('bill_id,product_name,hsn_code,quantity,base_rate,gst_rate,gst_amount,total').in('bill_id', salesBillIds)
-        : Promise.resolve({ data: [] }),
-      purchaseBillIds.length
-        ? supabase.from('purchase_bill_items').select('purchase_bill_id,product_name,hsn_code,quantity,base_rate,taxable_amount,gst_rate,gst_amount,cgst_amount,sgst_amount,igst_amount,total').in('purchase_bill_id', purchaseBillIds)
-        : Promise.resolve({ data: [] }),
+    const salesBillIds = salesBills.map(b => b.id)
+    const purchaseBillIds = purchaseBills.map(b => b.id)
+    const [salesItems, purchaseItems] = await Promise.all([
+      fetchItemsForBillIds('bill_items', 'bill_id', salesBillIds, 'bill_id,product_name,hsn_code,quantity,base_rate,gst_rate,gst_amount,total'),
+      fetchItemsForBillIds('purchase_bill_items', 'purchase_bill_id', purchaseBillIds, 'purchase_bill_id,product_name,hsn_code,quantity,base_rate,taxable_amount,gst_rate,gst_amount,cgst_amount,sgst_amount,igst_amount,total'),
     ])
-    return {
-      salesBills: salesBills || [],
-      purchaseBills: purchaseBills || [],
-      salesItems: salesItems || [],
-      purchaseItems: purchaseItems || [],
-      expenses: expenses || [],
-      stockValuation,
-    }
+    return { salesBills, purchaseBills, salesItems, purchaseItems, expenses, stockValuation }
   }
   if (tab === 'profitslab') {
-    const { data: bills } = await supabase
+    const bills = await fetchAllRows(() => supabase
       .from('bills')
       .select('id,bill_no,date,customer_name,total,payment_mode,payment_status')
       .eq('shop_id', shopId)
@@ -971,14 +957,15 @@ async function fetchReportsDirect({ shopId, tab, dateFrom, dateTo }) {  if (tab 
       .gte('date', dateFrom)
       .lte('date', dateTo)
       .order('date')
-    const billIds = (bills || []).map(b => b.id)
+      .order('id'))
+    const billIds = bills.map(b => b.id)
     const items = billIds.length
       ? await fetchItemsForBillIds('bill_items', 'bill_id', billIds, 'id,bill_id,product_id,product_name,quantity,gst_rate,gst_amount,cost_price,total')
       : []
-    return { bills: bills || [], items }
+    return { bills, items }
   }
   if (tab === 'recon') {
-    const { data: bills } = await supabase
+    const bills = await fetchAllRows(() => supabase
       .from('bills')
       .select('id,bill_no,date,customer_name,total,igst_amount')
       .eq('shop_id', shopId)
@@ -986,14 +973,15 @@ async function fetchReportsDirect({ shopId, tab, dateFrom, dateTo }) {  if (tab 
       .gte('date', dateFrom)
       .lte('date', dateTo)
       .order('date')
-    const billIds = (bills || []).map(b => b.id)
+      .order('id'))
+    const billIds = bills.map(b => b.id)
     const items = billIds.length
       ? await fetchItemsForBillIds('bill_items', 'bill_id', billIds, 'id,bill_id,product_id,product_name,hsn_code,quantity,gst_rate,gst_amount,cost_price,total')
       : []
 
     const productIds = [...new Set(items.map(item => item.product_id).filter(Boolean))]
     if (!productIds.length) {
-      return { bills: bills || [], items, products: [], purchaseItems: [], purchaseBills: [], priceHistory: [], productSalesItems: [] }
+      return { bills, items, products: [], purchaseItems: [], purchaseBills: [], priceHistory: [], productSalesItems: [] }
     }
 
     // Evidence for the expected rate is deliberately not limited to the report
@@ -1018,14 +1006,14 @@ async function fetchReportsDirect({ shopId, tab, dateFrom, dateTo }) {  if (tab 
       priceHistory = []
     }
 
-    return { bills: bills || [], items, products, purchaseItems, purchaseBills, priceHistory, productSalesItems }
+    return { bills, items, products, purchaseItems, purchaseBills, priceHistory, productSalesItems }
   }
   if (tab === 'topproducts') {
-    const { data: bills } = await supabase.from('bills').select('id').eq('shop_id', shopId).eq('bill_type', 'invoice').gte('date', dateFrom).lte('date', dateTo)
-    const billIds = (bills || []).map(b => b.id)
-    const { data: items } = billIds.length ? await supabase.from('bill_items').select('product_name,quantity,total').in('bill_id', billIds) : { data: [] }
+    const bills = await fetchAllRows(() => supabase.from('bills').select('id').eq('shop_id', shopId).eq('bill_type', 'invoice').gte('date', dateFrom).lte('date', dateTo).order('id'))
+    const billIds = bills.map(b => b.id)
+    const items = billIds.length ? await fetchItemsForBillIds('bill_items', 'bill_id', billIds, 'product_name,quantity,total') : []
     const aggregate = {}
-    ;(items || []).forEach(item => {
+    items.forEach(item => {
       if (!item.product_name) return
       if (!aggregate[item.product_name]) aggregate[item.product_name] = { qty: 0, amount: 0 }
       aggregate[item.product_name].qty += parseFloat(item.quantity) || 0

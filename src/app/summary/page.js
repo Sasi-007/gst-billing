@@ -4,8 +4,10 @@ import Link from 'next/link'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { supabase } from '@/lib/supabase'
 import { fmt } from '@/lib/gst'
+import { isItcBlocked } from '@/lib/itcStatus'
 import { buildActivityRows, calculateBankAccountSummaries, calculateExpenseCategoryBreakdown, calculateGrossProfitFromItems, getDateRangeForPeriod, todayStr } from '@/lib/finance'
 import { calculateCreditBalance } from '@/lib/credits'
+import { fetchAllRows, fetchAllRowsByIds } from '@/lib/supabaseBatch'
 import { readPageCache, writePageCache } from '@/lib/pageCache'
 import LoadingPlaceholder from '@/components/LoadingPlaceholder'
 import { usePageLoadingState } from '@/context/PageLoadingContext'
@@ -38,41 +40,39 @@ function SummaryCard({ label, value, hint, className = '' }) {
 
 async function fetchSummaryDirect(shopId, dateFrom, dateTo) {
   const [
-    billsRes, purchasesRes, expensesRes, investmentsRes, drawingsRes,
-    productsRes, bankAccountsRes, bankTransactionsRes, creditAccountsRes, creditEntriesRes,
+    bills, purchases, expenses, investments, drawings,
+    products, bankAccountsRes, bankTransactions, creditAccounts, creditEntries,
   ] = await Promise.all([
-    supabase.from('bills').select('id,date,total,subtotal,discount_amount,gst_amount,paid_amount,payment_mode,payment_status').eq('shop_id', shopId).eq('bill_type', 'invoice').gte('date', dateFrom).lte('date', dateTo).order('date', { ascending: false }),
-    supabase.from('purchase_bills').select('id,date,total,gst_amount,paid_amount,payment_mode,payment_status').eq('shop_id', shopId).gte('date', dateFrom).lte('date', dateTo).order('date', { ascending: false }),
-    supabase.from('expenses').select('id,expense_date,title,category,amount,payment_mode').eq('shop_id', shopId).eq('is_active', true).gte('expense_date', dateFrom).lte('expense_date', dateTo).order('expense_date', { ascending: false }),
-    supabase.from('investments').select('id,investment_date,source_name,amount,payment_mode').eq('shop_id', shopId).eq('is_active', true).gte('investment_date', dateFrom).lte('investment_date', dateTo).order('investment_date', { ascending: false }),
-    supabase.from('owner_drawings').select('id,drawing_date,title,amount,payment_mode,bank_account_id').eq('shop_id', shopId).eq('is_active', true).gte('drawing_date', dateFrom).lte('drawing_date', dateTo).order('drawing_date', { ascending: false }),
-    supabase.from('products').select('id,name,stock_qty,purchase_price,mrp,selling_price,min_stock,is_active').eq('shop_id', shopId).eq('is_active', true),
+    fetchAllRows(() => supabase.from('bills').select('id,date,total,subtotal,discount_amount,gst_amount,paid_amount,payment_mode,payment_status').eq('shop_id', shopId).eq('bill_type', 'invoice').gte('date', dateFrom).lte('date', dateTo).order('date', { ascending: false }).order('id')),
+    fetchAllRows(() => supabase.from('purchase_bills').select('id,date,total,gst_amount,paid_amount,payment_mode,payment_status,notes').eq('shop_id', shopId).gte('date', dateFrom).lte('date', dateTo).order('date', { ascending: false }).order('id')),
+    fetchAllRows(() => supabase.from('expenses').select('id,expense_date,title,category,amount,payment_mode').eq('shop_id', shopId).eq('is_active', true).gte('expense_date', dateFrom).lte('expense_date', dateTo).order('expense_date', { ascending: false }).order('id')),
+    fetchAllRows(() => supabase.from('investments').select('id,investment_date,source_name,amount,payment_mode').eq('shop_id', shopId).eq('is_active', true).gte('investment_date', dateFrom).lte('investment_date', dateTo).order('investment_date', { ascending: false }).order('id')),
+    fetchAllRows(() => supabase.from('owner_drawings').select('id,drawing_date,title,amount,payment_mode,bank_account_id').eq('shop_id', shopId).eq('is_active', true).gte('drawing_date', dateFrom).lte('drawing_date', dateTo).order('drawing_date', { ascending: false }).order('id')),
+    fetchAllRows(() => supabase.from('products').select('id,name,stock_qty,purchase_price,mrp,selling_price,min_stock,is_active').eq('shop_id', shopId).eq('is_active', true).order('id')),
     supabase.from('bank_accounts').select('*').eq('shop_id', shopId).eq('is_active', true).order('account_name'),
-    supabase.from('bank_transactions').select('*').eq('shop_id', shopId).eq('is_active', true),
-    supabase.from('credit_accounts').select('*').eq('shop_id', shopId).eq('is_active', true),
-    supabase.from('credit_entries').select('*').eq('shop_id', shopId),
+    fetchAllRows(() => supabase.from('bank_transactions').select('*').eq('shop_id', shopId).eq('is_active', true).order('id')),
+    fetchAllRows(() => supabase.from('credit_accounts').select('*').eq('shop_id', shopId).eq('is_active', true).order('id')),
+    fetchAllRows(() => supabase.from('credit_entries').select('*').eq('shop_id', shopId).order('id')),
   ])
 
-  const bills = billsRes.data || []
-  const billIds = bills.map(b => b.id)
-  let billItems = []
-  if (billIds.length > 0) {
-    const { data } = await supabase.from('bill_items').select('bill_id,quantity,total,cost_price').eq('shop_id', shopId).in('bill_id', billIds)
-    billItems = data || []
-  }
+  const billItems = await fetchAllRowsByIds(
+    () => supabase.from('bill_items').select('id,bill_id,quantity,total,cost_price').eq('shop_id', shopId).order('id'),
+    'bill_id',
+    bills.map(b => b.id)
+  )
 
   return {
     bills,
     billItems,
-    purchases: purchasesRes.data || [],
-    expenses: expensesRes.data || [],
-    investments: investmentsRes.data || [],
-    drawings: drawingsRes.data || [],
-    products: productsRes.data || [],
+    purchases,
+    expenses,
+    investments,
+    drawings,
+    products,
     bankAccounts: bankAccountsRes.data || [],
-    bankTransactions: bankTransactionsRes.data || [],
-    creditAccounts: creditAccountsRes.data || [],
-    creditEntries: creditEntriesRes.data || [],
+    bankTransactions,
+    creditAccounts,
+    creditEntries,
   }
 }
 
@@ -181,7 +181,7 @@ export default function SummaryPage() {
     const drawingsTotal = drawings.reduce((sum, drawing) => sum + Number(drawing.amount || 0), 0)
     const purchaseTotal = purchases.reduce((sum, purchase) => sum + Number(purchase.total || 0), 0)
     const outputGstTotal = bills.reduce((sum, bill) => sum + Number(bill.gst_amount || 0), 0)
-    const inputGstTotal = purchases.reduce((sum, purchase) => sum + Number(purchase.gst_amount || 0), 0)
+    const inputGstTotal = purchases.reduce((sum, purchase) => sum + (isItcBlocked(purchase) ? 0 : Number(purchase.gst_amount || 0)), 0)
     const netGstPayable = outputGstTotal - inputGstTotal
     const salesOutstanding = bills.reduce((sum, bill) => sum + Math.max(0, Number(bill.total || 0) - Number(bill.paid_amount || 0)), 0)
     const purchaseOutstanding = purchases.reduce((sum, purchase) => sum + Math.max(0, Number(purchase.total || 0) - Number(purchase.paid_amount || 0)), 0)
